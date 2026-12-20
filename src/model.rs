@@ -20,13 +20,27 @@ use bep_protocol::contract::{MoveAnalysis, MoveHint, MovesEvaluation, PositionEv
 use bep_protocol::gnubg_ids::{position_id_storage_base64, Board, MatchContext};
 
 use crate::board::to_puretd;
-use crate::ffi::{self, BoardState, Play, MAX_INPUT_SIZE, MAX_PLAYS, NN_PROB5_OUTPUTS, OFF_SENTINEL,
-    BAR_SENTINEL};
+use crate::ffi::{self, BoardState, Play, BAR_SENTINEL, MAX_PLAYS, NN_FORMAT_LEGACY,
+    NN_FORMAT_VERSION, NN_OUTPUT_PROB5, NN_PROB5_OUTPUTS, NUM_FEATURES, OFF_SENTINEL};
 
 /// Where the weights are, when nothing says otherwise: beside the executable,
 /// which is how the installed pack lays an engine out.
 const DEFAULT_WEIGHTS: &str = "puretd.bin";
 const WEIGHTS_ENV: &str = "PURETD_WEIGHTS";
+
+/// The one feature encoder this engine implements: `encode_state` in
+/// `bg_engine.c`, the 196-float view from the side on roll. A network trained on
+/// any other encoder would be fed the wrong features and answer confidently.
+const SUPPORTED_ENCODER: &str = "perspective196";
+
+/// How a loaded file was found to match [`SUPPORTED_ENCODER`].
+#[derive(Debug, PartialEq, Eq)]
+enum EncoderMatch {
+    /// A format-2 file that names the encoder.
+    Named,
+    /// A format-1 file, which names nothing; accepted by input width alone.
+    LegacyByWidth,
+}
 
 /// `nn_forward_prob5` returns these five, already sigmoid'd and clamped so the
 /// nested events cannot contradict each other.
@@ -73,6 +87,10 @@ impl Engine {
         let c_path = CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| format!("weights path {} is not usable as a C string", path.display()))?;
 
+        // Before any model exists: if the Rust mirror of the C structs is wrong,
+        // nothing read through it can be believed.
+        ffi::verify_layout()?;
+
         let mut model = ffi::NNModel::default();
         // SAFETY: `model` is owned and correctly shaped; `c_path` is a valid
         // NUL-terminated string that outlives the call.
@@ -80,22 +98,20 @@ impl Engine {
         if rc != 0 {
             return Err(format!("{} is not a BGNN model file", path.display()));
         }
-        if model.output_mode != 2 {
-            // SAFETY: nn_load succeeded, so the model owns allocations to release.
-            unsafe { ffi::nn_free(&mut model) };
-            return Err(format!(
-                "{} is output_mode {} — this engine needs a prob5 model, because the \
-                 protocol reports win/gammon/backgammon probabilities and a single \
-                 equity scalar cannot be taken apart into them.",
-                path.display(),
-                model.output_mode
-            ));
+        match check_model(&model, path) {
+            Ok(EncoderMatch::Named) => {}
+            Ok(EncoderMatch::LegacyByWidth) => eprintln!(
+                "puretd-engine: {} is a legacy format-{NN_FORMAT_LEGACY} file with no encoder \
+                 name; accepted as {SUPPORTED_ENCODER} because its input width is {NUM_FEATURES}",
+                path.display()
+            ),
+            Err(message) => {
+                // SAFETY: nn_load succeeded, so the model owns allocations to release.
+                unsafe { ffi::nn_free(&mut model) };
+                return Err(message);
+            }
         }
         let input_size = model.input_size as usize;
-        if input_size > MAX_INPUT_SIZE {
-            unsafe { ffi::nn_free(&mut model) };
-            return Err(format!("model wants {input_size} inputs, more than expected"));
-        }
 
         Ok(Self { model, input: vec![0.0; input_size] })
     }
@@ -223,6 +239,52 @@ impl Engine {
     }
 }
 
+/// Decide whether a loaded model is one this engine can evaluate correctly:
+/// a prob5 network, trained on the encoder `bg_engine.c` implements.
+///
+/// A format-2 file states its encoder and it has to be [`SUPPORTED_ENCODER`].
+/// A format-1 file states nothing, so there is no name to compare. Upstream's
+/// own C API resolves such a file by input width (196 is `perspective196`, 200
+/// is `cubeful_perspective196`), and this engine follows the same rule: a
+/// legacy file of width 196 is accepted and reported on stderr, any other width
+/// is refused.
+fn check_model(model: &ffi::NNModel, path: &Path) -> Result<EncoderMatch, String> {
+    if model.output_mode != NN_OUTPUT_PROB5 {
+        return Err(format!(
+            "{} is output_mode {} — this engine needs a prob5 model, because the \
+             protocol reports win/gammon/backgammon probabilities and a single \
+             equity scalar cannot be taken apart into them.",
+            path.display(),
+            model.output_mode
+        ));
+    }
+    // The encoder writes NUM_FEATURES floats; a wider input would be left
+    // partly zero and a narrower one would be overrun.
+    if model.input_size != NUM_FEATURES as i32 {
+        return Err(format!(
+            "{} wants {} inputs; this engine's encoder produces {NUM_FEATURES}",
+            path.display(),
+            model.input_size
+        ));
+    }
+    match model.format_version {
+        NN_FORMAT_VERSION => {
+            let name = model.encoder_name();
+            if name == SUPPORTED_ENCODER {
+                Ok(EncoderMatch::Named)
+            } else {
+                Err(format!(
+                    "{} was trained on encoder {name:?}; this engine implements \
+                     {SUPPORTED_ENCODER:?} only",
+                    path.display()
+                ))
+            }
+        }
+        NN_FORMAT_LEGACY => Ok(EncoderMatch::LegacyByWidth),
+        other => Err(format!("{} has unknown format version {other}", path.display())),
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         // SAFETY: the model was loaded by nn_load and is freed exactly once.
@@ -291,4 +353,63 @@ fn beside_executable(name: &str) -> Result<PathBuf, String> {
         .parent()
         .ok_or_else(|| "this executable has no parent directory".to_string())?;
     Ok(dir.join(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::raw::c_char;
+
+    fn model(format_version: i32, encoder: &str, input_size: i32, output_mode: i32) -> ffi::NNModel {
+        let mut model = ffi::NNModel::default();
+        model.format_version = format_version;
+        for (slot, byte) in model.encoder_name.iter_mut().zip(encoder.bytes()) {
+            *slot = byte as c_char;
+        }
+        model.input_size = input_size;
+        model.output_mode = output_mode;
+        model
+    }
+
+    fn check(model: &ffi::NNModel) -> Result<EncoderMatch, String> {
+        check_model(model, Path::new("test.bin"))
+    }
+
+    #[test]
+    fn a_named_supported_encoder_is_accepted() {
+        let m = model(NN_FORMAT_VERSION, SUPPORTED_ENCODER, 196, NN_OUTPUT_PROB5);
+        assert_eq!(check(&m), Ok(EncoderMatch::Named));
+    }
+
+    #[test]
+    fn another_encoder_is_refused_by_name() {
+        let m = model(NN_FORMAT_VERSION, "cubeful_perspective196", 196, NN_OUTPUT_PROB5);
+        let message = check(&m).expect_err("a different encoder must be refused");
+        assert!(message.contains("cubeful_perspective196"), "{message}");
+    }
+
+    #[test]
+    fn a_legacy_file_of_the_supported_width_is_accepted_as_legacy() {
+        let m = model(NN_FORMAT_LEGACY, "", 196, NN_OUTPUT_PROB5);
+        assert_eq!(check(&m), Ok(EncoderMatch::LegacyByWidth));
+    }
+
+    #[test]
+    fn a_legacy_file_of_another_width_is_refused() {
+        let m = model(NN_FORMAT_LEGACY, "", 200, NN_OUTPUT_PROB5);
+        assert!(check(&m).is_err());
+    }
+
+    #[test]
+    fn an_unknown_format_version_is_refused() {
+        let m = model(3, SUPPORTED_ENCODER, 196, NN_OUTPUT_PROB5);
+        assert!(check(&m).is_err());
+    }
+
+    #[test]
+    fn a_model_that_is_not_prob5_is_refused() {
+        let m = model(NN_FORMAT_VERSION, SUPPORTED_ENCODER, 196, 1);
+        let message = check(&m).expect_err("an equity model must be refused");
+        assert!(message.contains("prob5"), "{message}");
+    }
 }

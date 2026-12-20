@@ -7,10 +7,9 @@
 //! deliberate — the desktop packs are downloaded per user, and a bundled Python
 //! runtime would be two orders of magnitude larger than the thing it runs.
 //!
-//! Upstream: <https://github.com/alexstrehl/backgammon-ai-engine> (MIT), forked
-//! to customation/backgammon-ai-engine. The networks are self-play trained, so
-//! the MIT grant covers the weights as well as the code — they are not distilled
-//! from gnubg, whose weights are GPL.
+//! Upstream: <https://github.com/alexstrehl/puretd> (MIT), mirrored in
+//! customation/backgammon-ai-engine, whose `customation/parity-gate-puretd`
+//! branch is what this crate compiles.
 
 mod board;
 mod ffi;
@@ -127,6 +126,7 @@ fn handle(engine: &mut Engine, method: &str, params: &EvaluateParams, id: &Value
 }
 
 fn main() {
+    // Engine::load verifies the C struct layout before it reads any weights.
     let mut engine = match Engine::from_env() {
         Ok(engine) => engine,
         Err(message) => {

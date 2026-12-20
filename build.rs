@@ -8,8 +8,18 @@
 //! The sources come from our fork rather than being vendored, so upstream fixes
 //! arrive by pulling the fork instead of by hand-copying files that then drift.
 //! PURETD_SRC overrides the location for CI, where the checkout is elsewhere.
+//!
+//! Besides upstream's two files this compiles `c_check/layout.c`, which is ours:
+//! it reports the C compiler's own struct sizes and field offsets so the engine
+//! can prove at startup that `src/ffi.rs` mirrors them.
 
 use std::path::PathBuf;
+
+/// Our own C, living in this repository rather than in upstream's tree.
+const LAYOUT_SOURCE: &str = "c_check/layout.c";
+
+/// What `cc::Build::std` maps to `/std:c11` for cl.exe.
+const MSVC_C_STANDARD: &str = "c11";
 
 fn main() {
     let src = std::env::var("PURETD_SRC")
@@ -30,16 +40,31 @@ fn main() {
         println!("cargo:rerun-if-changed={}", path.display());
     }
 
-    cc::Build::new()
+    let layout = PathBuf::from(LAYOUT_SOURCE);
+    println!("cargo:rerun-if-changed={}", layout.display());
+
+    let mut build = cc::Build::new();
+    build
         .file(engine.join("bg_engine.c"))
         .file(inference.join("nn_eval.c"))
+        .file(&layout)
         .include(&engine)
         .include(&inference)
         .opt_level(2)
         // Upstream's own warnings are upstream's business; we compile their
         // code as they wrote it and do not patch it to silence anything.
-        .warnings(false)
-        .compile("puretd");
+        .warnings(false);
+
+    // bg_engine.c keeps its move-generation table in a C11 `_Thread_local`.
+    // MSVC compiles C as C89-plus-extensions unless asked for C11, and without
+    // the flag it rejects the keyword. gcc and clang already default to a
+    // standard that has it, and forcing a strict `-std=c11` on them would hide
+    // POSIX declarations upstream may rely on, so the flag is MSVC's alone.
+    if build.get_compiler().is_like_msvc() {
+        build.std(MSVC_C_STANDARD);
+    }
+
+    build.compile("puretd");
 
     println!("cargo:rerun-if-env-changed=PURETD_SRC");
 }

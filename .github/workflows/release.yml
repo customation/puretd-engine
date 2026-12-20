@@ -29,7 +29,7 @@ env:
   # The prob5 network: five outputs, which is what the protocol's
   # win/gammon/backgammon fields need. The cubeful model emits one equity
   # scalar and cannot fill them.
-  MODEL: cubeless_prob5_512_512_256_128.pt
+  MODEL: cubeless_prob5_512_512_256_256.pt
 
 jobs:
   weights:
@@ -40,10 +40,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: customation/backgammon-ai-engine
-          # Our branch, not the fork's master: master stays a clean mirror of
-          # upstream so pulling Alexander's changes is a fast-forward, and our
-          # parity gate lives beside it rather than in it.
-          ref: customation/parity-gate
+          # Our branch, not the fork's puretd-upstream: that one stays a clean
+          # mirror of github.com/alexstrehl/puretd so pulling Alexander's
+          # changes is a fast-forward, and our parity gate lives beside it
+          # rather than in it.
+          ref: customation/parity-gate-puretd
           path: puretd
 
       - uses: actions/setup-python@v5
@@ -116,7 +117,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: customation/backgammon-ai-engine
-          ref: customation/parity-gate
+          ref: customation/parity-gate-puretd
           path: backgammon-ai-engine
 
       - name: Check out the protocol
