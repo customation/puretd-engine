@@ -21,6 +21,7 @@ use bep_protocol::contract::{
     CubeEvaluation, MoveAnalysis, MoveHint, MovesEvaluation, PositionEvaluation,
 };
 use bep_protocol::gnubg_ids::{position_id_storage_base64, Board, MatchContext};
+use bep_protocol::notation;
 use janowski_cube::bep as cube;
 
 use crate::board::{opponents_view, to_puretd};
@@ -176,6 +177,52 @@ impl Engine {
         die1: i32,
         die2: i32,
     ) -> Result<MovesEvaluation, String> {
+        let ranked = self.ranked(board, context, position_id, match_id, die1, die2)?;
+        Ok(MovesEvaluation {
+            die1,
+            die2,
+            alternatives: ranked.into_iter().map(|(hint, _)| hint).collect(),
+        })
+    }
+
+    /// The played move beside the best one. The played move is found by the
+    /// position it leads to, not by its text: the same play is written many
+    /// ways, and a text that merely fails to match must not be mistaken for
+    /// some other move.
+    pub fn analyze_move(
+        &mut self,
+        board: &Board,
+        context: &MatchContext,
+        position_id: &str,
+        match_id: &str,
+        die1: i32,
+        die2: i32,
+        played: &str,
+    ) -> Result<MoveAnalysis, String> {
+        let ranked = self.ranked(board, context, position_id, match_id, die1, die2)?;
+        let reached = notation::other_side(
+            &notation::apply(board, played).map_err(|e| format!("played move {played:?}: {e}"))?,
+        );
+        let best = ranked.first().map(|(hint, _)| hint.clone()).ok_or("no legal play to analyse")?;
+        let played = ranked
+            .iter()
+            .find(|(_, resulting)| *resulting == reached)
+            .map(|(hint, _)| hint.clone())
+            .ok_or_else(|| format!("{played:?} is not a legal play of {die1}-{die2} in {position_id}"))?;
+        Ok(MoveAnalysis { played, best })
+    }
+
+    /// Every legal play, best first, each with the position it leads to as
+    /// the opponent sees it.
+    fn ranked(
+        &mut self,
+        board: &Board,
+        context: &MatchContext,
+        position_id: &str,
+        match_id: &str,
+        die1: i32,
+        die2: i32,
+    ) -> Result<Vec<(MoveHint, Board)>, String> {
         if !(1..=6).contains(&die1) || !(1..=6).contains(&die2) {
             return Err(format!("dice {die1}-{die2} are not both 1..6"));
         }
@@ -220,32 +267,33 @@ impl Engine {
 
         let best_equity = scored.first().map(|s| s.0).unwrap_or(0.0);
         let storage_id = position_id_storage_base64(position_id).unwrap_or_default();
-        let alternatives = scored
+        Ok(scored
             .iter()
             .enumerate()
-            .map(|(rank, (equity, p, index))| MoveHint {
-                gnubg_position_id: storage_id.clone(),
-                gnubg_match_id: match_id.to_string(),
-                die1,
-                die2,
-                evaluation_engine_id: 0,
-                plies: 1,
-                rank: rank as i32 + 1,
-                move_notation: notation(&plays[*index]),
-                equity: *equity,
-                error_vs_best: best_equity - *equity,
-                // Reported from the MOVER's side, so the win/lose halves swap
-                // with the equity above.
-                win_prob: 1.0 - p.win,
-                win_gammon: p.lose_gammon,
-                win_backgammon: p.lose_backgammon,
-                lose_gammon: p.win_gammon,
-                lose_backgammon: p.win_backgammon,
-                evaluated_utc: now_utc(),
+            .map(|(rank, (equity, p, index))| {
+                let hint = MoveHint {
+                    gnubg_position_id: storage_id.clone(),
+                    gnubg_match_id: match_id.to_string(),
+                    die1,
+                    die2,
+                    evaluation_engine_id: 0,
+                    plies: 1,
+                    rank: rank as i32 + 1,
+                    move_notation: notation(&plays[*index]),
+                    equity: *equity,
+                    error_vs_best: best_equity - *equity,
+                    // Reported from the MOVER's side, so the win/lose halves
+                    // swap with the equity above.
+                    win_prob: 1.0 - p.win,
+                    win_gammon: p.lose_gammon,
+                    win_backgammon: p.lose_backgammon,
+                    lose_gammon: p.win_gammon,
+                    lose_backgammon: p.win_backgammon,
+                    evaluated_utc: now_utc(),
+                };
+                (hint, opponents_view(&plays[*index].resulting_state))
             })
-            .collect();
-
-        Ok(MovesEvaluation { die1, die2, alternatives })
+            .collect())
     }
 }
 
@@ -300,17 +348,6 @@ impl Drop for Engine {
         // SAFETY: the model was loaded by nn_load and is freed exactly once.
         unsafe { ffi::nn_free(&mut self.model) };
     }
-}
-
-/// Pick out the played alternative, falling back to the best when the host did
-/// not name one (or named one this engine did not generate).
-pub fn analysis_for(moves: MovesEvaluation, played: Option<&str>) -> Option<MoveAnalysis> {
-    let best = moves.alternatives.first()?.clone();
-    let played = played
-        .and_then(|notation| moves.alternatives.iter().find(|h| h.move_notation == notation))
-        .cloned()
-        .unwrap_or_else(|| best.clone());
-    Some(MoveAnalysis { played, best })
 }
 
 /// Standard notation for one play: `8/5 6/5`, `bar/20`, `6/off`.
