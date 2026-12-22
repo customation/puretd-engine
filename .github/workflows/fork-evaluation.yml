@@ -1,0 +1,56 @@
+# Temporary: runs the HendrikReh/puretd fork's own parity, match and benchmark
+# suites on Apple Silicon, the only platform its fast forward pass exists for,
+# so its quality can be judged without waiting on its x64 fallback.
+# Lives only on the fork-evaluation branch.
+name: fork-evaluation
+on:
+  push:
+    branches: [fork-evaluation]
+env:
+  FORK_REPOSITORY: HendrikReh/puretd
+  FORK_COMMIT: b598e0a
+jobs:
+  evaluate:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Fetch the fork
+        run: |
+          git clone https://github.com/${FORK_REPOSITORY}.git fork
+          git -C fork checkout "${FORK_COMMIT}"
+          uname -m
+          sysctl -n machdep.cpu.brand_string
+          sysctl -n hw.perflevel0.physicalcpu
+      - name: Build its C backends
+        working-directory: fork
+        run: bash c_api/build.sh neon cblas ref
+      - name: Export its weights
+        working-directory: fork
+        run: python3 tools/export_bgnv_stdlib.py --all
+      - name: Build its bearoff table
+        working-directory: fork
+        run: cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example build_bearoff
+      - name: Run each of its test suites
+        working-directory: fork
+        run: |
+          failed=0
+          for suite in bearoff_parity phase2_oracle_parity phase3_2ply_parity phase4_match_parity match_math_tests phase5_rollout_gate phase6_3ply_cube; do
+            echo "::group::${suite}"
+            if cargo test --release --manifest-path rust/Cargo.toml -p puretd-search --test "${suite}"; then
+              echo "SUITE ${suite}: passed" >> "${RUNNER_TEMP}/suites.txt"
+            else
+              echo "SUITE ${suite}: FAILED" >> "${RUNNER_TEMP}/suites.txt"
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          cat "${RUNNER_TEMP}/suites.txt"
+          exit "${failed}"
+      - name: Time its 2-ply search
+        if: always()
+        working-directory: fork
+        run: cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example bench_2ply
+      - name: Run its 3-ply cube benchmark against rollout references
+        if: always()
+        working-directory: fork
+        run: cargo run --release --manifest-path rust/Cargo.toml -p puretd-search --example bench_phase6_3ply
