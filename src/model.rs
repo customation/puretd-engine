@@ -1,25 +1,29 @@
 //! Loading PureTD's weights and asking them questions.
 //!
-//! Two things are deliberately NOT done here.
+//! The network answers one question: how does this position end when it is
+//! played out without the doubling cube. Everything about the cube — the
+//! cubeful equity of a position, the no-double / take / pass equities of a
+//! cube decision, and the equity a play is ranked by under a cube and a match
+//! score — is the `janowski-cube` crate's mathematics applied to those five
+//! probabilities. Results are therefore "PureTD's probabilities with Janowski
+//! cube mathematics": PureTD's own cubeful model, which learns doubling as
+//! actions inside the RL, is not what is consulted here.
 //!
-//! No cube evaluation. PureTD does have a cubeful model, but it learns doubling
-//! as actions inside the RL rather than deriving no-double / take / drop equities
-//! the way BEP's cube contract asks for, and a single scalar cannot be pulled
-//! apart into those three numbers. Inventing them would produce confident cube
-//! advice the engine never gave, so `describe` declares the methods this level
-//! actually answers and `evaluateCube` is simply not one of them.
-//!
-//! No lookahead. One forward pass per candidate, which is gnubg's 0-ply and XG's
-//! 1-ply. PureTD ships an n-ply search in `c_engine/bg_nply.c`; wiring it up is
-//! its own piece of work with its own parity gate, not something to slip in.
+//! One thing is deliberately NOT done here: lookahead. One forward pass per
+//! candidate, which is gnubg's 0-ply and XG's 1-ply. PureTD ships an n-ply
+//! search in `c_engine/bg_nply.c`; wiring it up is its own piece of work with
+//! its own parity gate, not something to slip in.
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 
-use bep_protocol::contract::{MoveAnalysis, MoveHint, MovesEvaluation, PositionEvaluation};
+use bep_protocol::contract::{
+    CubeEvaluation, MoveAnalysis, MoveHint, MovesEvaluation, PositionEvaluation,
+};
 use bep_protocol::gnubg_ids::{position_id_storage_base64, Board, MatchContext};
+use janowski_cube::bep as cube;
 
-use crate::board::to_puretd;
+use crate::board::{opponents_view, to_puretd};
 use crate::ffi::{self, BoardState, Play, BAR_SENTINEL, MAX_PLAYS, NN_FORMAT_LEGACY,
     NN_FORMAT_VERSION, NN_OUTPUT_PROB5, NN_PROB5_OUTPUTS, NUM_FEATURES, OFF_SENTINEL};
 
@@ -53,12 +57,18 @@ struct Probabilities {
 }
 
 impl Probabilities {
-    /// Cubeless money equity, the same reduction `nn_eval.c` performs.
-    fn equity(&self) -> f64 {
-        2.0 * self.win + self.win_gammon + self.win_backgammon
-            - self.lose_gammon
-            - self.lose_backgammon
-            - 1.0
+    /// The same five numbers as the cube mathematics takes them. PureTD clamps
+    /// its outputs into range, so a refusal here means the weights or the
+    /// forward pass are broken, and it is reported rather than patched over.
+    fn for_cube(&self) -> Result<janowski_cube::Probabilities, String> {
+        janowski_cube::Probabilities::new(
+            self.win,
+            self.win_gammon,
+            self.win_backgammon,
+            self.lose_gammon,
+            self.lose_backgammon,
+        )
+        .map_err(|e| format!("the network's output is not usable: {e}"))
     }
 }
 
@@ -137,35 +147,30 @@ impl Engine {
         }
     }
 
-    pub fn evaluate_position(&mut self, board: &Board) -> Result<PositionEvaluation, String> {
+    pub fn evaluate_position(
+        &mut self,
+        board: &Board,
+        context: &MatchContext,
+    ) -> Result<PositionEvaluation, String> {
         let state = to_puretd(board);
-        let p = self.probabilities(&state);
-        Ok(PositionEvaluation {
-            equity: p.equity(),
-            // Cubeless: this level owns no cube model, and repeating the
-            // cubeless number under a cubeful name would be a claim, not a value.
-            cubeful_equity: p.equity(),
-            win_prob: p.win,
-            win_gammon: p.win_gammon,
-            win_backgammon: p.win_backgammon,
-            lose_gammon: p.lose_gammon,
-            lose_backgammon: p.lose_backgammon,
-        })
+        let p = self.probabilities(&state).for_cube()?;
+        cube::position_evaluation(&p, board, context).map_err(|e| e.to_string())
     }
 
     pub fn evaluate_cube(
         &mut self,
-        _board: &Board,
-        _context: &MatchContext,
-    ) -> Result<serde_json::Value, String> {
-        Err("this engine does not answer cube decisions; describe lists the methods \
-             this level supports"
-            .to_string())
+        board: &Board,
+        context: &MatchContext,
+    ) -> Result<CubeEvaluation, String> {
+        let state = to_puretd(board);
+        let p = self.probabilities(&state).for_cube()?;
+        cube::cube_evaluation(&p, board, context).map_err(|e| e.to_string())
     }
 
     pub fn evaluate_moves(
         &mut self,
         board: &Board,
+        context: &MatchContext,
         position_id: &str,
         match_id: &str,
         die1: i32,
@@ -201,9 +206,14 @@ impl Engine {
             let p = self.forward();
             // The encoded features describe the position AFTER the play, with
             // the opponent on roll, so the network's answer is from their side.
-            // Negating puts every candidate back in the mover's terms, which is
-            // what "best play" has to be ranked in.
-            let equity = -p.equity();
+            // The play is worth what that leaves the opponent — cube, score and
+            // all — negated, which is what "best play" has to be ranked in.
+            let equity = cube::equity_after_move(
+                &p.for_cube()?,
+                &opponents_view(&plays[index].resulting_state),
+                context,
+            )
+            .map_err(|e| e.to_string())?;
             scored.push((equity, p, index));
         }
         scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));

@@ -37,14 +37,26 @@ This wrapper is MIT too.
 which is what gnubg calls 0-ply and XG calls 1-ply. BEP declares the XG
 convention.
 
-The level names the methods it supports, and **`evaluateCube` is not among
-them**. PureTD does have a cubeful model, but it learns doubling as actions
-inside the reinforcement learner rather than producing the no-double / take /
-drop equities the cube contract asks for, and a single scalar cannot be taken
-apart into three. Answering with invented numbers would be worse than not
-answering, so a host is told up front instead of discovering it from an error.
+The network gives five numbers for a position: the chances of winning, and of
+winning or losing a gammon or a backgammon, when the game is played out without
+the doubling cube. Everything about the cube is computed from those five by the
+[`janowski-cube`](https://github.com/customation/backgammon-engine-protocol/tree/main/janowski-cube)
+crate — Janowski's model for money play, and the same interpolation over the
+Kazaross-XG2 match equity table for match play:
 
-A **prob5** model is required. The flagship cubeful network emits one equity
+- `evaluateCube` answers with no-double, double/take and double/pass equities
+  and the cube action, at any score up to 25-away;
+- `evaluatePosition` reports the cubeful equity alongside the cubeless one;
+- `evaluateMoves` and `analyzeMove` rank plays by what they are worth under
+  the cube and the score in the match id, so gammons count for what they are
+  worth at that score.
+
+These are **PureTD's probabilities with Janowski cube mathematics**. PureTD's
+own cubeful model, which learns doubling as actions inside the reinforcement
+learner, is not consulted: it emits one equity scalar and no cube decision a
+host could show.
+
+A **prob5** model is required. The cubeful network emits one equity
 scalar, which cannot populate the protocol's win/gammon/backgammon fields; the
 engine refuses an equity-mode file with an explanation rather than reporting
 zeros.

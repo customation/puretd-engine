@@ -54,13 +54,13 @@ fn describe() -> Describe {
             display_name: Some("PureTD".to_string()),
             ply_depth: Some(1),
             rollout: None,
-            // Named explicitly, and evaluateCube is deliberately absent. PureTD
-            // learns doubling as actions inside the RL rather than producing the
-            // no-double / take / drop equities the cube contract asks for, and
-            // one scalar cannot be taken apart into three. A host is told what
-            // this engine answers instead of discovering it from an error.
+            // Named explicitly, so a host is told what this engine answers
+            // instead of discovering it from an error. The cube in every one
+            // of them is Janowski's mathematics over the network's
+            // probabilities (see model.rs), not PureTD's own cubeful model.
             methods: Some(vec![
                 methods::EVALUATE_POSITION.to_string(),
+                methods::EVALUATE_CUBE.to_string(),
                 methods::EVALUATE_MOVES.to_string(),
                 methods::ANALYZE_MOVE.to_string(),
             ]),
@@ -90,7 +90,7 @@ fn handle(engine: &mut Engine, method: &str, params: &EvaluateParams, id: &Value
 
     let result = match method {
         methods::EVALUATE_POSITION => engine
-            .evaluate_position(&board)
+            .evaluate_position(&board, &context)
             .and_then(|e| serde_json::to_value(e).map_err(|e| e.to_string())),
         methods::EVALUATE_CUBE => engine
             .evaluate_cube(&board, &context)
@@ -100,7 +100,7 @@ fn handle(engine: &mut Engine, method: &str, params: &EvaluateParams, id: &Value
                 return jsonrpc::error(Some(id), codes::INVALID_PARAMS, "die1 and die2 are required");
             };
             let (die1, die2) = if die1 <= die2 { (die1, die2) } else { (die2, die1) };
-            match engine.evaluate_moves(&board, &params.position_id, &params.match_id, die1, die2) {
+            match engine.evaluate_moves(&board, &context, &params.position_id, &params.match_id, die1, die2) {
                 Err(e) => Err(e),
                 Ok(moves) => {
                     if method == methods::EVALUATE_MOVES {

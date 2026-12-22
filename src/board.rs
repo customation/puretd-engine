@@ -61,6 +61,20 @@ pub fn to_puretd(board: &Board) -> BoardState {
     state
 }
 
+/// A PureTD board that was built by [`to_puretd`] and then played on, seen by
+/// the player who did NOT make the play: the mover was WHITE, so this is
+/// BLACK's view, in the layout a decoded Position ID has.
+pub fn opponents_view(state: &BoardState) -> Board {
+    let mut board: Board = [0; 26];
+    for i in 0..NUM_POINTS {
+        // BLACK counts the points from the other end and owns the negatives.
+        board[NUM_POINTS - i] = -state.points[i];
+    }
+    board[25] = state.bar[BLACK as usize];
+    board[0] = state.bar[WHITE as usize];
+    board
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,5 +121,29 @@ mod tests {
             + state.off[BLACK as usize];
         assert_eq!(white, CHECKERS_PER_PLAYER);
         assert_eq!(black, CHECKERS_PER_PLAYER);
+    }
+
+    /// The opening position is the same from both chairs.
+    #[test]
+    fn the_opening_position_looks_the_same_to_the_opponent() {
+        let decoded = decode_position_id(OPENING).expect("opening id decodes");
+        assert_eq!(opponents_view(&to_puretd(&decoded)), decoded);
+    }
+
+    /// A lopsided board, turned around by hand: the mover's ace point is the
+    /// opponent's 24 point, and each side's bar changes ends.
+    #[test]
+    fn the_opponent_sees_the_board_from_the_other_end() {
+        let mut board: Board = [0; 26];
+        board[1] = 3; // mover's ace point
+        board[20] = -2; // opponent's 5 point
+        board[25] = 1; // mover on the bar
+        board[0] = 2; // opponent on the bar
+        let seen = opponents_view(&to_puretd(&board));
+        assert_eq!(seen[24], -3);
+        assert_eq!(seen[5], 2);
+        assert_eq!(seen[0], 1);
+        assert_eq!(seen[25], 2);
+        assert_eq!(seen.iter().filter(|c| **c != 0).count(), 4);
     }
 }
